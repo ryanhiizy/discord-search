@@ -2,7 +2,6 @@ use crate::Error;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EPOCH: i64 = 1420070400000;
@@ -30,6 +29,8 @@ CREATE TABLE IF NOT EXISTS channels (
   blocked_at INTEGER,                  -- when access was denied (ms)
   threads_scanned TEXT                 -- ISO time of last archived-thread scan
 );
+CREATE INDEX IF NOT EXISTS channels_name ON channels (lower(name));
+CREATE INDEX IF NOT EXISTS channels_parent ON channels (parent_id);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
   channel_id INTEGER NOT NULL,
@@ -295,25 +296,18 @@ fn int_arg(args: &Map<String, Value>, key: &str, fallback: f64, lo: f64, hi: f64
     n.clamp(lo, hi) as i64
 }
 
-struct Chan {
-    guild_id: i64,
-    parent_id: Option<i64>,
-    name: String,
-    kind: i64,
-}
-
 struct Msg {
     id: i64,
     channel_id: i64,
     author: String,
-    reply_to: Option<i64>,
+    reply: Option<String>,
     text: String,
 }
 
-const COLS: &str = "m.id, m.channel_id, m.author, m.reply_to, m.text";
+const COLS: &str = "m.id, m.channel_id, m.author, (SELECT author FROM messages WHERE id=m.reply_to), m.text";
 
 fn msg(r: &Row) -> rusqlite::Result<Msg> {
-    Ok(Msg { id: r.get(0)?, channel_id: r.get(1)?, author: r.get(2)?, reply_to: r.get(3)?, text: r.get(4)? })
+    Ok(Msg { id: r.get(0)?, channel_id: r.get(1)?, author: r.get(2)?, reply: r.get(3)?, text: r.get(4)? })
 }
 
 fn all<T>(
@@ -330,35 +324,16 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
         return Ok("No data yet. Call discord_sync first.".into());
     };
 
-    let channels: HashMap<i64, Chan> = all(db, "SELECT id, guild_id, parent_id, name, type FROM channels", [], |r| {
-        Ok((r.get(0)?, Chan { guild_id: r.get(1)?, parent_id: r.get(2)?, name: r.get(3)?, kind: r.get(4)? }))
-    })?
-    .into_iter()
-    .collect();
-    let guilds: HashMap<i64, String> =
-        all(db, "SELECT id, name FROM guilds", [], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
-    let label = |id: i64| {
-        let Some(c) = channels.get(&id) else { return format!("#{id}") };
-        let name = match c.parent_id.and_then(|p| channels.get(&p)) {
-            Some(parent) if parent.kind != 4 => format!("#{} › {}", parent.name, c.name),
-            _ => format!("#{}", c.name),
-        };
-        if guilds.len() > 1 {
-            format!("{} {name}", guilds.get(&c.guild_id).map_or("undefined", String::as_str))
-        } else {
-            name
-        }
-    };
-
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Sql> = Vec::new();
     if let Some(channel) = arg(args, "channel") {
         let key = channel.strip_prefix('#').unwrap_or(&channel).to_lowercase();
+        let id = key.parse::<i64>().ok().filter(|n| n.to_string() == key);
         let ids = all(
             db,
-            "SELECT id FROM channels WHERE CAST(id AS TEXT) = ?1 OR lower(name) = ?1
-             OR parent_id IN (SELECT id FROM channels WHERE CAST(id AS TEXT) = ?1 OR lower(name) = ?1)",
-            [Sql::Text(key)],
+            "WITH chosen AS (SELECT id FROM channels WHERE id=?1 OR lower(name)=?2)
+             SELECT id FROM chosen UNION SELECT id FROM channels WHERE parent_id IN chosen",
+            [id.map_or(Sql::Null, Sql::Integer), Sql::Text(key)],
             |r| r.get::<_, i64>(0),
         )?;
         if ids.is_empty() {
@@ -379,40 +354,51 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
             .push("(instr(lower(m.author), ?) OR instr(lower(m.username), ?) OR CAST(m.author_id AS TEXT) = ?)".into());
         params.extend([Sql::Text(a.clone()), Sql::Text(a.clone()), Sql::Text(a)]);
     }
+    let filtered = !conds.is_empty();
+    // Keep ranges and chronological order on the FTS cursor. Ordering by
+    // the joined table's identical id makes SQLite sort every hit before LIMIT.
+    let query = arg(args, "query").map(|q| js_trim(&q).to_string()).filter(|q| !q.is_empty());
+    let id = if query.is_some() { "messages_fts.rowid" } else { "m.id" };
     if let Some(after) = arg(args, "after") {
-        conds.push("m.id > ?".into());
+        conds.push(format!("{id} > ?"));
         params.push(Sql::Integer(bound(&after, "after")?));
     }
     if let Some(before) = arg(args, "before") {
-        conds.push("m.id < ?".into());
+        conds.push(format!("{id} < ?"));
         params.push(Sql::Integer(bound(&before, "before")?));
     }
 
     let limit = int_arg(args, "limit", 20.0, 1.0, 200.0);
-    let query = arg(args, "query").map(|q| js_trim(&q).to_string()).filter(|q| !q.is_empty());
     let sort_arg = arg(args, "sort");
     let sort = match (&query, sort_arg.as_deref()) {
-        (Some(_), s) => s.unwrap_or("relevance").to_string(),
-        (None, Some("oldest")) => "oldest".into(),
-        (None, _) => "newest".into(),
+        (Some(_), s) => s.unwrap_or("relevance"),
+        (None, Some("oldest")) => "oldest",
+        (None, _) => "newest",
     };
-    let order = match sort.as_str() {
-        "newest" => "m.id DESC",
-        "oldest" => "m.id ASC",
-        _ => "rank",
+    let ranked = !matches!(sort, "newest" | "oldest");
+    let order = match sort {
+        "newest" => format!("{id} DESC"),
+        "oldest" => format!("{id} ASC"),
+        // Let SQLite retain only the best LIMIT rows instead of asking FTS5 to sort the full set.
+        _ => "rank, messages_fts.rowid".into(),
     };
 
     let run = |q: Option<&str>| {
         let mut c: Vec<&str> = q.map(|_| "messages_fts MATCH ?").into_iter().collect();
         c.extend(conds.iter().map(String::as_str));
-        let from = if q.is_some() {
-            format!("SELECT {COLS} FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid")
-        } else {
-            format!("SELECT {COLS} FROM messages m")
-        };
         let filter = if c.is_empty() { String::new() } else { format!(" WHERE {}", c.join(" AND ")) };
+        let sql = if ranked && !filtered {
+            format!(
+                "SELECT {COLS} FROM (SELECT rowid, rank FROM messages_fts{filter} ORDER BY {order} LIMIT ?) h
+                 JOIN messages m ON m.id=h.rowid ORDER BY h.rank, h.rowid"
+            )
+        } else {
+            let join =
+                if q.is_some() { "messages_fts JOIN messages m ON m.id = messages_fts.rowid" } else { "messages m" };
+            format!("SELECT {COLS} FROM {join}{filter} ORDER BY {order} LIMIT ?")
+        };
         let p = q.map(|q| Sql::Text(q.into())).into_iter().chain(params.iter().cloned()).chain([Sql::Integer(limit)]);
-        all(db, &format!("{from}{filter} ORDER BY {order} LIMIT ?"), p, msg)
+        all(db, &sql, p, msg)
     };
 
     let mut note = String::new();
@@ -429,50 +415,58 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
     };
 
     let context = int_arg(args, "context", 0.0, 0.0, 20.0);
-    let around =
-        |m: &Msg, sql: &str| all(db, sql, [Sql::Integer(m.channel_id), Sql::Integer(m.id), Sql::Integer(context)], msg);
-    let line = |m: &Msg, mark: &str| -> Result<String, Error> {
-        let reply = match m.reply_to {
-            Some(id) => {
-                db.query_row("SELECT author FROM messages WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()?
-            }
-            None => None,
-        };
-        let reply = reply.filter(|r| !r.is_empty()).map(|r| format!(" ↩ {r}")).unwrap_or_default();
-        Ok(format!("{mark}{} {}{reply}: {}", fmt_time(id_to_ms(m.id)), m.author, m.text))
+    let mut labels = db.prepare(
+        "SELECT c.guild_id, (CASE WHEN (SELECT count(*) FROM guilds)>1 THEN coalesce(g.name, 'undefined') || ' ' ELSE '' END)
+                  || '#' || coalesce(p.name || ' › ', '') || c.name
+         FROM channels c LEFT JOIN channels p ON p.id=c.parent_id AND p.type!=4
+         LEFT JOIN guilds g ON g.id=c.guild_id WHERE c.id=?",
+    )?;
+    let mut neighbors = if context > 0 {
+        let select = format!("SELECT {COLS} FROM messages m WHERE channel_id=? AND id");
+        Some((
+            db.prepare(&format!("{select} < ? ORDER BY id DESC LIMIT ?"))?,
+            db.prepare(&format!("{select} > ? ORDER BY id ASC LIMIT ?"))?,
+        ))
+    } else {
+        None
     };
-
-    let mut out = Vec::with_capacity(hits.len() + 1);
     let pending = get_meta(db, "pending")?.and_then(|p| p.trim().parse::<f64>().ok()).filter(|p| *p != 0.0);
-    out.push(format!(
+    let mut out = format!(
         "{}{} results, {sort}{note} · synced {}{}",
         hits.len(),
         if hits.len() as i64 == limit { "+" } else { "" },
         parse_iso(&synced_at).map_or_else(|| "NaNd ago".into(), ago),
         pending.map_or_else(String::new, |p| format!(" · {p} channels still backfilling (discord_sync)")),
-    ));
+    );
     for m in &hits {
-        let guild = channels.get(&m.channel_id).map_or_else(|| "undefined".into(), |c| c.guild_id.to_string());
-        let mut block =
-            format!("{} · https://discord.com/channels/{guild}/{}/{}", label(m.channel_id), m.channel_id, m.id);
-        let mut push = |text: String| {
-            block.push('\n');
-            block.push_str(&text);
+        use std::fmt::Write;
+        let (guild, name): (String, String) = labels
+            .query_row([m.channel_id], |r| Ok((r.get::<_, i64>(0)?.to_string(), r.get(1)?)))
+            .optional()?
+            .unwrap_or_else(|| ("undefined".into(), format!("#{}", m.channel_id)));
+        write!(out, "\n\n{name} · https://discord.com/channels/{guild}/{}/{}", m.channel_id, m.id).unwrap();
+        let mut push = |m: &Msg, mark: &str| {
+            write!(out, "\n{mark}{} {}", fmt_time(id_to_ms(m.id)), m.author).unwrap();
+            if let Some(author) = m.reply.as_ref().filter(|r| !r.is_empty()) {
+                out.push_str(" ↩ ");
+                out.push_str(author);
+            }
+            out.push_str(": ");
+            out.push_str(&m.text);
         };
-        if context == 0 {
-            push(line(m, "")?);
+        if let Some((before, after)) = &mut neighbors {
+            let args = [m.channel_id, m.id, context];
+            let rows = before.query_map(args, msg)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for r in rows.iter().rev() {
+                push(r, "  ");
+            }
+            push(m, "> ");
+            for r in after.query_map(args, msg)? {
+                push(&r?, "  ");
+            }
         } else {
-            let before = "SELECT m.id, m.channel_id, m.author, m.reply_to, m.text FROM messages m WHERE channel_id = ? AND id < ? ORDER BY id DESC LIMIT ?";
-            let after = "SELECT m.id, m.channel_id, m.author, m.reply_to, m.text FROM messages m WHERE channel_id = ? AND id > ? ORDER BY id ASC LIMIT ?";
-            for r in around(m, before)?.iter().rev() {
-                push(line(r, "  ")?);
-            }
-            push(line(m, "> ")?);
-            for r in &around(m, after)? {
-                push(line(r, "  ")?);
-            }
+            push(m, "");
         }
-        out.push(block);
     }
-    Ok(out.join("\n\n"))
+    Ok(out)
 }

@@ -101,10 +101,8 @@ fn tools() -> Value {
 
 fn call_tool(params: &Value) -> Value {
     let result = match params["name"].as_str() {
-        Some("discord_search") => db().and_then(|db| {
-            let args = params["arguments"].as_object().cloned().unwrap_or_else(Map::new);
-            store::search(&db.lock().unwrap(), &args)
-        }),
+        Some("discord_search") => db()
+            .and_then(|db| store::search(&db.lock().unwrap(), params["arguments"].as_object().unwrap_or(&Map::new()))),
         Some("discord_sync") => sync_now(50_000),
         name => Err(Error(format!("Unknown tool: {}", name.unwrap_or("undefined")))),
     };

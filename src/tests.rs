@@ -161,6 +161,12 @@ fn search_ranking_stemming_filters_context_links() {
     );
 
     matches(&s(json!({ "query": "crash" })), r"#help › Crash help .*\n.*bob: \[file: crash-log.txt\]");
+    matches(&s(json!({ "channel": "13" })), "crash-log");
+    matches(&s(json!({ "channel": "013" })), "No channel");
+    for (sort, first) in [("newest", 102), ("oldest", 101), ("relevance", 101)] {
+        let result = s(json!({"query":"chatter", "sort":sort, "after":sid(99), "before":sid(103), "limit":1}));
+        assert!(result.ends_with(&format!("chatter {first}")), "{result}");
+    }
     matches(&s(json!({ "channel": "help" })), "crash-log"); // channel filter includes threads
     matches(&s(json!({ "channel": "nope" })), r#"No channel "nope". Channels: .*general"#);
     matches(&s(json!({ "author": "bob" })), "^1 results");
