@@ -128,11 +128,12 @@ fn handle(msg: &Value) -> Result<Value, (i64, String)> {
 }
 
 fn reply(id: &Value, outcome: Result<Value, (i64, String)>) -> String {
+    let mut response = json!({ "jsonrpc": "2.0", "id": id });
     match outcome {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        Ok(result) => response["result"] = result,
+        Err((code, message)) => response["error"] = json!({ "code": code, "message": message }),
     }
-    .to_string()
+    response.to_string()
 }
 
 fn send(line: &str) {

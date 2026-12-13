@@ -7,18 +7,15 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled", "cache"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[profile.release.package.libsqlite3-sys]
-opt-level = 2

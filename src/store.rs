@@ -60,7 +60,8 @@ pub fn open(path: &str) -> Result<Connection, Error> {
 }
 
 pub fn get_meta(db: &Connection, key: &str) -> Result<Option<String>, Error> {
-    Ok(db.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0)).optional()?.flatten())
+    let mut stmt = db.prepare_cached("SELECT value FROM meta WHERE key = ?")?;
+    Ok(stmt.query_row([key], |r| r.get(0)).optional()?.flatten())
 }
 pub fn set_meta(db: &Connection, key: &str, value: &str) -> Result<(), Error> {
     db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value", [key, value])?;
@@ -230,12 +231,6 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     .map(|t| t + ms)
 }
 
-/// Local time, e.g. 2026-01-01 09:30.
-fn fmt_time(ms: i64) -> String {
-    let (y, mo, d, h, mi, _) = wall_of(ms.div_euclid(1000));
-    format!("{:04}-{:02}-{d:02} {h:02}:{mi:02}", y + 1900, mo + 1)
-}
-
 fn round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
@@ -316,10 +311,12 @@ fn all<T>(
     params: impl IntoIterator<Item = Sql>,
     f: impl FnMut(&Row) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<Vec<T>> {
-    db.prepare(sql)?.query_map(params_from_iter(params), f)?.collect()
+    db.prepare_cached(sql)?.query_map(params_from_iter(params), f)?.collect()
 }
 
 pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Error> {
+    // A concurrent sync must not change channel labels or context halfway through a result.
+    let _snapshot = db.unchecked_transaction()?;
     let Some(synced_at) = get_meta(db, "synced_at")? else {
         return Ok("No data yet. Call discord_sync first.".into());
     };
@@ -415,7 +412,7 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
     };
 
     let context = int_arg(args, "context", 0.0, 0.0, 20.0);
-    let mut labels = db.prepare(
+    let mut labels = db.prepare_cached(
         "SELECT c.guild_id, (CASE WHEN (SELECT count(*) FROM guilds)>1 THEN coalesce(g.name, 'undefined') || ' ' ELSE '' END)
                   || '#' || coalesce(p.name || ' › ', '') || c.name
          FROM channels c LEFT JOIN channels p ON p.id=c.parent_id AND p.type!=4
@@ -424,8 +421,8 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
     let mut neighbors = if context > 0 {
         let select = format!("SELECT {COLS} FROM messages m WHERE channel_id=? AND id");
         Some((
-            db.prepare(&format!("{select} < ? ORDER BY id DESC LIMIT ?"))?,
-            db.prepare(&format!("{select} > ? ORDER BY id ASC LIMIT ?"))?,
+            db.prepare_cached(&format!("{select} < ? ORDER BY id DESC LIMIT ?"))?,
+            db.prepare_cached(&format!("{select} > ? ORDER BY id ASC LIMIT ?"))?,
         ))
     } else {
         None
@@ -446,7 +443,8 @@ pub fn search(db: &Connection, args: &Map<String, Value>) -> Result<String, Erro
             .unwrap_or_else(|| ("undefined".into(), format!("#{}", m.channel_id)));
         write!(out, "\n\n{name} · https://discord.com/channels/{guild}/{}/{}", m.channel_id, m.id).unwrap();
         let mut push = |m: &Msg, mark: &str| {
-            write!(out, "\n{mark}{} {}", fmt_time(id_to_ms(m.id)), m.author).unwrap();
+            let (y, mo, d, h, mi, _) = wall_of(id_to_ms(m.id).div_euclid(1000));
+            write!(out, "\n{mark}{:04}-{:02}-{d:02} {h:02}:{mi:02} {}", y + 1900, mo + 1, m.author).unwrap();
             if let Some(author) = m.reply.as_ref().filter(|r| !r.is_empty()) {
                 out.push_str(" ↩ ");
                 out.push_str(author);

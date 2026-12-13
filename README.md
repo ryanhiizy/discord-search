@@ -1,8 +1,7 @@
 # discord-search
 
 MCP server that keeps a local, full-text-searchable copy of a Discord server for
-agents. One Rust binary (~1.4 MB, ~3 MB idle RSS) with bundled SQLite FTS5; HTTPS
-goes through the system `curl`.
+agents. One Rust binary bundles SQLite FTS5 and uses the system `curl` for HTTPS.
 
 - `discord_sync` fetches new messages from every channel and thread the bot can
   read. The first run backfills full history in budgeted passes; later runs only

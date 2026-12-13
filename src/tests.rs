@@ -182,6 +182,22 @@ fn search_ranking_stemming_filters_context_links() {
 }
 
 #[test]
+fn searches_release_their_snapshot_and_reuse_only_the_statement() {
+    let db = Mutex::new(open(":memory:").unwrap());
+    let (_, fetch) = fake_discord();
+    sync(&db, &Client::new("x", &fetch), 50_000).unwrap();
+    let db = db.lock().unwrap();
+    let q = args(json!({ "query": "deploy", "context": 1 }));
+    assert!(search(&db, &q).unwrap().contains("#general"));
+    assert!(db.is_autocommit());
+    db.execute("UPDATE channels SET name = 'renamed' WHERE id = 11", []).unwrap();
+    assert!(search(&db, &args(json!({ "after": "bad" }))).is_err());
+    assert!(db.is_autocommit());
+    let result = search(&db, &q).unwrap();
+    assert!(result.contains("#renamed") && !result.contains("#general"));
+}
+
+#[test]
 fn search_before_any_sync() {
     let db = open(":memory:").unwrap();
     assert_eq!(search(&db, &args(json!({ "query": "x" }))).unwrap(), "No data yet. Call discord_sync first.");
